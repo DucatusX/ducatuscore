@@ -1,7 +1,22 @@
 import { expect } from 'chai';
+import { ethers } from 'ethers';
 import { Transactions } from '../src';
 
 describe('Transaction Creation', () => {
+  it('should serialize the exact send-max amount for a native DUCX transfer', () => {
+    const amount = '5467999999999854234';
+    const tx = Transactions.create({
+      chain: 'DUCX',
+      network: 'livenet',
+      nonce: 0,
+      gasPrice: 692000000000007,
+      gasLimit: 21000,
+      recipients: [{ address: '0x0000000000000000000000000000000000000001', amount }]
+    });
+
+    expect(ethers.utils.parseTransaction(tx).value.toString()).to.equal(amount);
+  });
+
   it('should create a BTC tx', () => {
     const recipients = [{ address: 'mpNpzMoprLnSBu8CWDunNCYeJq3Mzdk59V', amount: 1e8 }];
     const change = 'msnAsQcCdtzDyiSWb4ZnNxFwUy3P9ogQvY';

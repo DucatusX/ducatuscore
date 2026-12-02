@@ -92,18 +92,30 @@ export class DucxChain implements IChain {
   }
 
   getWalletSendMaxInfo(server, wallet, opts, cb) {
-    server.getBalance({}, (err, balance) => {
-      if (err) return cb(err);
-      const { availableAmount } = balance;
-      let fee = opts.feePerKb * Defaults.MIN_DUCX_GAS_LIMIT;
-      return cb(null, {
-        utxosBelowFee: 0,
-        amountBelowFee: 0,
-        amount: toWeiBN(availableAmount).sub(toWeiBN(fee)).toString(),
-        feePerKb: opts.feePerKb,
-        fee
+    const calculateSendMax = (feeErr, feePerKb) => {
+      if (feeErr) return cb(feeErr);
+      if (!Number.isSafeInteger(feePerKb) || feePerKb < Defaults.MIN_FEE_PER_KB) {
+        return cb(new ClientError('Invalid fee per KB'));
+      }
+
+      server.getBalance({}, (err, balance) => {
+        if (err) return cb(err);
+        const fee = toWeiBN(feePerKb).muln(Defaults.MIN_DUCX_GAS_LIMIT);
+        const amount = toWeiBN(balance.availableAmount).sub(fee);
+        if (amount.lten(0)) return cb(Errors.INSUFFICIENT_FUNDS_FOR_FEE);
+
+        return cb(null, {
+          utxosBelowFee: 0,
+          amountBelowFee: 0,
+          amount: amount.toString(),
+          feePerKb,
+          fee: Number(fee.toString())
+        });
       });
-    });
+    };
+
+    if (_.isNumber(opts.feePerKb)) return calculateSendMax(null, opts.feePerKb);
+    return server._getFeePerKb(wallet, opts, calculateSendMax);
   }
 
   getDustAmountValue() {
@@ -277,6 +289,10 @@ export class DucxChain implements IChain {
       const availableAmount = toWeiBN(balance.availableAmount);
 
       const txpTotalAmount = txpTotalWei(txp);
+      const fee =
+        txp.outputs?.length === 1 && Number.isSafeInteger(txp.gasPrice) && Number.isSafeInteger(txp.gasLimit)
+          ? toWeiBN(txp.gasPrice).mul(toWeiBN(txp.gasLimit))
+          : toWeiBN(txp.fee);
 
       if (totalAmount.lt(txpTotalAmount)) {
         return cb(Errors.INSUFFICIENT_FUNDS);
@@ -296,7 +312,7 @@ export class DucxChain implements IChain {
               return cb(this.checkTx(txp));
             }
           });
-        } else if (availableAmount.sub(toWeiBN(txp.fee)).lt(txpTotalAmount)) {
+        } else if (availableAmount.sub(fee).lt(txpTotalAmount)) {
           return cb(
             new ClientError(
               Errors.codes.INSUFFICIENT_FUNDS_FOR_FEE,

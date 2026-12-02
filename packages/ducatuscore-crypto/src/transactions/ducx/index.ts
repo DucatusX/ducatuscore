@@ -29,6 +29,11 @@ export class DUCXTxProvider {
     let { chainId } = params;
     chainId = chainId || this.getChainId(network);
     const { address, amount } = recipients[0];
+    // Keep integer strings exact and expand legacy numeric amounts written in scientific notation.
+    const amountWei =
+      typeof amount === 'string' && /^\d+$/.test(amount)
+        ? amount
+        : Number(amount).toLocaleString('fullwide', { useGrouping: false });
 
     const txData = {
       nonce: utils.toHex(nonce),
@@ -36,9 +41,7 @@ export class DUCXTxProvider {
       gasPrice: utils.toHex(gasPrice),
       to: address,
       data,
-      // bn.js error
-      // necessary transform 1e21 to 1000000000000000000000
-      value: utils.toHex(Number(amount).toLocaleString('fullwide', { useGrouping: false })),
+      value: utils.toHex(amountWei),
       chainId
     };
     return ethers.utils.serializeTransaction(txData);

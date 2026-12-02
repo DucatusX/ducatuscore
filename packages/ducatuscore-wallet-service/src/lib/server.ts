@@ -1945,8 +1945,20 @@ export class WalletService implements IWalletService {
       }
 
       if (_.isNumber(opts.feePerKb)) {
-        if (opts.feePerKb < Defaults.MIN_FEE_PER_KB || opts.feePerKb > Defaults.MAX_FEE_PER_KB[wallet.chain])
-          return cb(new ClientError('Invalid fee per KB'));
+        const invalidFee = new ClientError('Invalid fee per KB');
+        if (opts.feePerKb < Defaults.MIN_FEE_PER_KB) return cb(invalidFee);
+
+        if (opts.feePerKb > Defaults.MAX_FEE_PER_KB[wallet.chain]) {
+          if (wallet.chain !== Constants.CHAINS.DUCX || !Number.isSafeInteger(opts.feePerKb)) return cb(invalidFee);
+
+          // Existing clients send back the numeric rate from getFeeLevels.
+          return this.getFeeLevels({ chain: wallet.chain, network: wallet.network }, (feeErr, levels) => {
+            if (feeErr) return cb(feeErr);
+            if (!levels.some(level => level.feePerKb === opts.feePerKb)) return cb(invalidFee);
+
+            return ChainService.getWalletSendMaxInfo(this, wallet, opts, cb);
+          });
+        }
       }
 
       return ChainService.getWalletSendMaxInfo(this, wallet, opts, cb);
