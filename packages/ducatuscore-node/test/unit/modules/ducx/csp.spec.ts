@@ -12,6 +12,28 @@ describe('DUCX Chain State Provider', function() {
   const chain = 'DUCX';
   const network = 'testnet';
 
+  it('should read the send-max balance and confirmed nonce at the same block', async () => {
+    const sandbox = sinon.createSandbox();
+    const address = '0x0000000000000000000000000000000000000001';
+    const getTransactionCount = sandbox.stub();
+    getTransactionCount.withArgs(address, 1000).resolves(53);
+    getTransactionCount.withArgs(address, 'pending').resolves(54);
+    const getBalance = sandbox.stub();
+    getBalance.withArgs(address, 1000).resolves('43422480730299705060');
+    const web3Stub = { eth: { getBlockNumber: sandbox.stub().resolves(1000), getBalance, getTransactionCount } };
+    sandbox.stub(BaseEVMStateProvider, 'rpcs').value({ DUCX: { [network]: { web3: web3Stub, rpc: sinon.stub() } } });
+
+    try {
+      expect(await DUCX.getSendMaxState(network, address)).to.deep.equal({
+        nonce: 53,
+        pendingNonce: 54,
+        balance: '43422480730299705060'
+      });
+    } finally {
+      sandbox.restore();
+    }
+  });
+
   it('should be able to get web3', async () => {
     const sandbox = sinon.createSandbox();
     const web3Stub = { eth: { getBlockNumber: sandbox.stub().resolves(1) } };

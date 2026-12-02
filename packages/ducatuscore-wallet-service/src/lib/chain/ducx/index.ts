@@ -117,28 +117,53 @@ export class DucxChain implements IChain {
         return cb(new ClientError('Invalid fee per KB'));
       }
 
-      server.getBalance({}, (err, balance) => {
+      server.getMainAddresses({ reverse: true, limit: 1 }, (err, addresses) => {
         if (err) return cb(err);
-        const gasLimit = Defaults.MIN_DUCX_GAS_LIMIT;
-        const fee = Number(toWeiBN(feePerKb).muln(gasLimit).toString());
-        // The client sends the numeric fee back and getFee derives the gas price from it.
-        const proposalGasPrice = gasPriceForFee(fee, gasLimit);
-        const reservedFee = toWeiBN(Math.max(feePerKb, proposalGasPrice)).muln(gasLimit);
-        const amount = toWeiBN(balance.availableAmount).sub(reservedFee);
-        if (amount.lten(0)) return cb(Errors.INSUFFICIENT_FUNDS_FOR_FEE);
+        if (!addresses.length) return cb(Errors.INSUFFICIENT_FUNDS_FOR_FEE);
 
-        return cb(null, {
-          utxosBelowFee: 0,
-          amountBelowFee: 0,
-          amount: legacyCompatibleSendMaxAmount(amount).toString(),
-          feePerKb,
-          fee
+        this.getSendMaxState(server, wallet, addresses[0].address, (err, state) => {
+          if (err) return cb(err);
+          const gasLimit = Defaults.MIN_DUCX_GAS_LIMIT;
+          const fee = Number(toWeiBN(feePerKb).muln(gasLimit).toString());
+          // The client sends the numeric fee back and getFee derives the gas price from it.
+          const proposalGasPrice = gasPriceForFee(fee, gasLimit);
+          const reservedFee = toWeiBN(Math.max(feePerKb, proposalGasPrice)).muln(gasLimit);
+          const amount = state.availableAmount.sub(reservedFee);
+          if (amount.lten(0)) return cb(Errors.INSUFFICIENT_FUNDS_FOR_FEE);
+
+          return cb(null, {
+            utxosBelowFee: 0,
+            amountBelowFee: 0,
+            amount: legacyCompatibleSendMaxAmount(amount).toString(),
+            feePerKb,
+            fee
+          });
         });
       });
     };
 
     if (_.isNumber(opts.feePerKb)) return calculateSendMax(null, opts.feePerKb);
     return server._getFeePerKb(wallet, opts, calculateSendMax);
+  }
+
+  private getSendMaxState(server, wallet, address: string, cb) {
+    const bc = server._getBlockchainExplorer(wallet.chain || wallet.coin, wallet.network);
+    if (!bc) return cb(new Error('Could not get blockchain explorer instance'));
+
+    bc.getSendMaxState(address, (err, state) => {
+      if (err) return cb(err);
+      if (state.pendingNonce > state.nonce) return cb(Errors.LOCKED_FUNDS);
+
+      server.getPendingTxs({}, (err, txps) => {
+        if (err) return cb(err);
+        const totalAmount = toWeiBN(state.balance);
+        return cb(null, {
+          nonce: state.nonce,
+          totalAmount,
+          availableAmount: totalAmount.sub(lockedSumWei(txps))
+        });
+      });
+    });
   }
 
   getDustAmountValue() {
@@ -305,7 +330,7 @@ export class DucxChain implements IChain {
   }
 
   selectTxInputs(server, txp, wallet, opts, cb) {
-    server.getBalance({ wallet, tokenAddress: opts.tokenAddress }, (err, balance) => {
+    const checkBalance = (err, balance) => {
       if (err) return cb(err);
 
       const totalAmount = toWeiBN(balance.totalAmount);
@@ -349,6 +374,16 @@ export class DucxChain implements IChain {
           return cb(this.checkTx(txp));
         }
       }
+    };
+
+    // Older clients pass the fee from Send Max without the sendMax flag.
+    const isNativeSendMax = !opts.tokenAddress && !opts.multisigContractAddress && (opts.sendMax || _.isNumber(opts.fee));
+    if (!isNativeSendMax) return server.getBalance({ wallet, tokenAddress: opts.tokenAddress }, checkBalance);
+
+    this.getSendMaxState(server, wallet, txp.from, (err, state) => {
+      if (err) return cb(err);
+      if (Number(txp.nonce) !== state.nonce) return cb(Errors.TX_NONCE_CONFLICT);
+      return checkBalance(null, state);
     });
   }
 

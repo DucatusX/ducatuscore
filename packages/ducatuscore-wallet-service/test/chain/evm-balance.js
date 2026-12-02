@@ -110,6 +110,11 @@ const ONE_WEI_MORE = '57899999999999997953';
 
       it('should quote a spendable amount after subtracting the fee', function(done) {
         const server = {
+          _getBlockchainExplorer: () => ({
+            getSendMaxState: (address, cb) => cb(null, { nonce: 0, pendingNonce: 0, balance: AWKWARD_WEI })
+          }),
+          getMainAddresses: (opts, cb) => cb(null, [{ address: '0x01' }]),
+          getPendingTxs: (opts, cb) => cb(null, []),
           getBalance: (opts, cb) => cb(null, { totalAmount: AWKWARD_WEI, availableAmount: AWKWARD_WEI })
         };
         instance.getWalletSendMaxInfo(server, {}, { feePerKb: 1000000000 }, (err, info) => {

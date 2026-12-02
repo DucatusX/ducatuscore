@@ -7,6 +7,11 @@ export const DucxRoutes = Router();
 DucxRoutes.get('/api/DUCX/:network/address/:address/txs/count', async (req, res) => {
   let { address, network } = req.params;
   try {
+    if (req.query.sendMax === '1') {
+      const state = await DUCX.getSendMaxState(network, address);
+      res.set('Cache-Control', 'no-store').json(state);
+      return;
+    }
     const nonce = await DUCX.getAccountNonce(network, address);
     res.json({ nonce });
   } catch (err) {

@@ -101,6 +101,38 @@ describe('V8', () => {
 
   wallet.beAuthPrivateKey2 = new B.PrivateKey();
 
+  describe('#getSendMaxState', () => {
+    const address = '0x0000000000000000000000000000000000000001';
+    const explorer = response =>
+      new V8({
+        chain: 'ducx',
+        network: 'livenet',
+        url: 'http://dummy',
+        request: { get: sinon.stub().resolves(response) }
+      });
+
+    it('requests a fresh account state with the balance in exact wei', done => {
+      const state = { nonce: 53, pendingNonce: 54, balance: '43422480730299705060' };
+      const be = explorer(state);
+      be.getSendMaxState(address, (err, result) => {
+        should.not.exist(err);
+        result.should.deep.equal(state);
+        sinon.assert.calledWith(be.request.get, `http://dummy/api/DUCX/mainnet/address/${address}/txs/count?sendMax=1`, {
+          json: true
+        });
+        done();
+      });
+    });
+
+    it('rejects a response without pending state from an older node', done => {
+      explorer({ nonce: 53 }).getSendMaxState(address, (err, state) => {
+        err.message.should.equal('Invalid DUCX send-max state from node');
+        should.not.exist(state);
+        done();
+      });
+    });
+  });
+
   describe('#listTransactions', () => {
     it('should handle partial json results', done => {
       class PartialJson {
@@ -372,6 +404,27 @@ describe('V8', () => {
   });
 
   describe('#broadcast', () => {
+    it('returns locked funds without retrying when the DUCX node reports an unaffordable replacement', done => {
+      const broadcast = sinon.stub().rejects({
+        statusCode: 500,
+        error:
+          'Returned error: insufficient funds for gas * price + value: balance 43422480730299705060, ' +
+          'queued cost 39977700000000000000, tx bumped 23440980730299703000, overshot 19996199999999997940'
+      });
+      class BroadcastRejected {
+        broadcast(payload) {
+          return broadcast(payload);
+        }
+      }
+
+      const be = new V8({ chain: 'ducx', network: 'livenet', url: 'http://dummy', client: BroadcastRejected });
+      be.broadcast('xxx', err => {
+        err.code.should.equal('LOCKED_FUNDS');
+        sinon.assert.calledOnce(broadcast);
+        done();
+      });
+    });
+
     it('should broadcast a TX', done => {
       class BroadcastOk {
         broadcast(payload) {

@@ -9,6 +9,7 @@ import logger from '../logger';
 import { Client } from './v8/client';
 
 const $ = require('preconditions').singleton();
+const Errors = require('../errors/errordefinitions');
 const Ducatuscore = require('@ducatuscore/lib');
 const Ducatuscore_ = {
   btc: Ducatuscore,
@@ -255,6 +256,15 @@ export class V8 {
         return cb(null, ret.txid);
       })
       .catch(err => {
+        const message = err?.error;
+        if (
+          this.chain === Constants.CHAINS.DUCX &&
+          typeof message === 'string' &&
+          message.includes('insufficient funds for gas * price + value:') &&
+          /\b(?:queued|pooled) cost [1-9]\d*/.test(message)
+        ) {
+          return cb(Errors.LOCKED_FUNDS);
+        }
         if (count > 3) {
           logger.error('FINAL Broadcast error: %o', err);
           return cb(err);
@@ -408,6 +418,26 @@ export class V8 {
       .catch(err => {
         return cb(err);
       });
+  }
+
+  getSendMaxState(address: string, cb) {
+    const url = `${this.baseUrl}/address/${encodeURIComponent(address)}/txs/count?sendMax=1`;
+    this.request.get(url, { json: true }).then(
+      state => {
+        if (
+          !Number.isSafeInteger(state?.nonce) ||
+          state.nonce < 0 ||
+          !Number.isSafeInteger(state.pendingNonce) ||
+          state.pendingNonce < state.nonce ||
+          typeof state.balance !== 'string' ||
+          !/^\d+$/.test(state.balance)
+        ) {
+          return cb(new Error('Invalid DUCX send-max state from node'));
+        }
+        return cb(null, state);
+      },
+      cb
+    );
   }
 
   estimateGas(opts, cb) {
