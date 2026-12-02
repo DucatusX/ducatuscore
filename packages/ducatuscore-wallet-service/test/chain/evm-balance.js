@@ -108,13 +108,15 @@ const ONE_WEI_MORE = '57899999999999997953';
 
     describe('getWalletSendMaxInfo', function() {
 
-      it('should subtract the fee without losing wei', function(done) {
+      it('should quote a spendable amount after subtracting the fee', function(done) {
         const server = {
           getBalance: (opts, cb) => cb(null, { totalAmount: AWKWARD_WEI, availableAmount: AWKWARD_WEI })
         };
         instance.getWalletSendMaxInfo(server, {}, { feePerKb: 1000000000 }, (err, info) => {
           should.not.exist(err);
-          const expected = (BigInt(AWKWARD_WEI) - BigInt(info.fee)).toString();
+          const expected = chain === 'ducx'
+            ? '57899978999999996000'
+            : (BigInt(AWKWARD_WEI) - BigInt(info.fee)).toString();
           info.amount.should.equal(expected);
           done();
         });

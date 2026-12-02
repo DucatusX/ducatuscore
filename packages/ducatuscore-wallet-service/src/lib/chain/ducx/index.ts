@@ -13,6 +13,25 @@ const Constants = Common.Constants;
 const Defaults = Common.Defaults;
 const Errors = require('../../errors/errordefinitions');
 
+function gasPriceForFee(fee: number, gasLimit: number): number {
+  return Number((fee / gasLimit).toFixed());
+}
+
+function legacyCompatibleSendMaxAmount(amount) {
+  const numericAmount = Number(amount.toString());
+  const roundedAmount = toWeiBN(numericAmount);
+  if (roundedAmount.lte(amount)) return roundedAmount;
+
+  // The legacy serializer rounds through a double. Use the preceding positive double
+  // if its current decimal representation would spend more than the wallet has.
+  const bits = new DataView(new ArrayBuffer(8));
+  bits.setFloat64(0, numericAmount);
+  const low = bits.getUint32(4);
+  if (low === 0) bits.setUint32(0, bits.getUint32(0) - 1);
+  bits.setUint32(4, (low - 1) >>> 0);
+  return toWeiBN(bits.getFloat64(0));
+}
+
 export class DucxChain implements IChain {
   /**
    * Converts Ducatuscore Balance Response.
@@ -100,16 +119,20 @@ export class DucxChain implements IChain {
 
       server.getBalance({}, (err, balance) => {
         if (err) return cb(err);
-        const fee = toWeiBN(feePerKb).muln(Defaults.MIN_DUCX_GAS_LIMIT);
-        const amount = toWeiBN(balance.availableAmount).sub(fee);
+        const gasLimit = Defaults.MIN_DUCX_GAS_LIMIT;
+        const fee = Number(toWeiBN(feePerKb).muln(gasLimit).toString());
+        // The client sends the numeric fee back and getFee derives the gas price from it.
+        const proposalGasPrice = gasPriceForFee(fee, gasLimit);
+        const reservedFee = toWeiBN(Math.max(feePerKb, proposalGasPrice)).muln(gasLimit);
+        const amount = toWeiBN(balance.availableAmount).sub(reservedFee);
         if (amount.lten(0)) return cb(Errors.INSUFFICIENT_FUNDS_FOR_FEE);
 
         return cb(null, {
           utxosBelowFee: 0,
           amountBelowFee: 0,
-          amount: amount.toString(),
+          amount: legacyCompatibleSendMaxAmount(amount).toString(),
           feePerKb,
-          fee: Number(fee.toString())
+          fee
         });
       });
     };
@@ -187,7 +210,7 @@ export class DucxChain implements IChain {
           }
           if (isSendMax) {
             // This is used for sendmax
-            gasPrice = feePerKb = Number((opts.fee / (inGasLimit || defaultGasLimit)).toFixed());
+            gasPrice = feePerKb = gasPriceForFee(opts.fee, inGasLimit || defaultGasLimit);
           }
           gasLimit = inGasLimit || defaultGasLimit;
           fee += feePerKb * gasLimit;

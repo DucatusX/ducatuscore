@@ -42,7 +42,21 @@ describe('Chain DUCX', function() {
       server.getSendMaxInfo({ feePerKb: quotedRate }, (err, info) => {
         should.not.exist(err);
         info.feePerKb.should.equal(quotedRate);
-        info.amount.should.equal('5467999999999854234');
+        info.amount.should.equal('5467999999999854000');
+        Number(info.amount).toLocaleString('fullwide', { useGrouping: false }).should.equal(info.amount);
+        (BigInt(balance) - BigInt(info.amount) - BigInt(quotedRate) * 21000n).toString().should.equal('234');
+        done();
+      });
+    });
+
+    it('uses the closest compatible amount below a power-of-two boundary', function(done) {
+      const feePerKb = 1000000000;
+      const availableAmount = (18446744073709551615n + BigInt(feePerKb) * 21000n).toString();
+      server.getBalance = (_opts, cb) => cb(null, { availableAmount });
+      server.getSendMaxInfo({ feePerKb }, (err, info) => {
+        should.not.exist(err);
+        info.amount.should.equal('18446744073709550000');
+        Number(info.amount).toLocaleString('fullwide', { useGrouping: false }).should.equal(info.amount);
         done();
       });
     });
@@ -78,7 +92,7 @@ describe('Chain DUCX', function() {
 
       server.getSendMaxInfo({ feePerKb: gasPrice }, (err, info) => {
         should.not.exist(err);
-        info.amount.should.equal('5467999999999959234');
+        info.amount.should.equal('5467999999999959000');
 
         const chain = new DucxChain();
         chain.checkTx = () => null;
@@ -88,6 +102,26 @@ describe('Chain DUCX', function() {
           done();
         });
       });
+    });
+
+    it('reserves enough balance when the draft recovers a higher gas price from the numeric fee', async function() {
+      const feePerKb = 9007199254740985;
+      const gasLimit = 21000;
+      const availableAmount = '189151184349560707234';
+      server.getFeeLevels = (_opts, cb) => cb(null, [{ level: 'normal', feePerKb }]);
+      server.getBalance = (_opts, cb) => cb(null, { availableAmount });
+      const info = await new Promise((resolve, reject) => {
+        server.getSendMaxInfo({ feePerKb }, (err, result) => (err ? reject(err) : resolve(result)));
+      });
+
+      const draft = await new DucxChain().getFee(server, { coin: 'ducx', network: 'livenet' }, {
+        feeLevel: 'normal',
+        fee: info.fee,
+        outputs: [{ amount: info.amount, gasLimit }]
+      });
+      draft.gasPrice.should.equal(feePerKb + 1);
+      info.amount.should.equal('1234');
+      (BigInt(info.amount) + BigInt(draft.gasPrice) * BigInt(gasLimit)).toString().should.equal(availableAmount);
     });
   });
 });
