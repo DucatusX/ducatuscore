@@ -328,6 +328,7 @@ export class V8 {
 
     const opts = {
       includeMempool: true,
+      groupTokenTransfers: this.chain === 'ducx' && this.v8network === 'mainnet' && !!wallet.tokenAddress,
       pubKey: wallet.beAuthPublicKey2,
       payload: {},
       startBlock: undefined,
@@ -339,8 +340,16 @@ export class V8 {
 
     const txStream = client.listTransactions(opts);
     let statusCode;
+    let tokenRevision: string | undefined;
+    let indexedHeight: number | undefined;
     txStream.on('response', res => {
       statusCode = res.statusCode;
+      const revision = res.headers?.['x-token-history-revision'];
+      if (typeof revision === 'string') {
+        tokenRevision = revision;
+        const height = Number(res.headers['x-token-indexed-height']);
+        if (Number.isSafeInteger(height) && height > 0) indexedHeight = height;
+      }
     });
     txStream.on('data', raw => {
       acum = acum + raw.toString();
@@ -372,6 +381,10 @@ export class V8 {
           parseError = e;
           return false;
         }
+        // The chain can advance between the response headers and the final
+        // history rows. Display fallback rows but refresh them on the next page.
+        const beyondIndex = indexedHeight != null && tx.height > indexedHeight;
+        if (tx.metadataPending === true || beyondIndex) indexedHeight = undefined;
         // v8 field name differences
         if (tx.value) tx.amount = tx.satoshis / 1e8;
 
@@ -383,7 +396,8 @@ export class V8 {
       }
       console.timeEnd(perfKey);
       // blockTime on unconf is 'seenTime';
-      return cb(null, _.flatten(_.orderBy(unconf, 'blockTime', 'desc').concat(txs.reverse())));
+      const history = _.flatten(_.orderBy(unconf, 'blockTime', 'desc').concat(txs.reverse()));
+      return cb(null, history, tokenRevision, indexedHeight);
     });
 
     txStream.on('error', e => {

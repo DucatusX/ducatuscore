@@ -146,6 +146,9 @@ export class Client {
     if (multisigContractAddress) {
       apiUrl = `${this.baseUrl}/ethmultisig/transactions/${multisigContractAddress}?`;
     }
+    if (params.groupTokenTransfers && !multisigContractAddress) {
+      query += 'groupTokenTransfers=true&';
+    }
     if (includeMempool) {
       query += 'includeMempool=true';
     }

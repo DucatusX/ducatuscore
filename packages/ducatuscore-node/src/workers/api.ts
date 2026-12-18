@@ -27,6 +27,7 @@ export const ClusteredApiWorker = async () => {
 
   services.push(Storage, Event);
   if (cluster.isPrimary) {
+    services.push(Modules);
     if (args.DEBUG || !args.CLUSTER) {
       services.push(Api);
     } else {

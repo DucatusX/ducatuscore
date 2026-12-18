@@ -28,6 +28,9 @@ export const P2pWorker = async () => {
 
   // start a particular chain and network, or all of them
   const { CHAIN: chain, NETWORK: network } = process.env;
+  if (!chain || !network || (chain === 'DUCX' && network === 'mainnet')) {
+    services.push(Modules);
+  }
   if (chain && network) {
     const chainConfig = Config.chainConfig({ chain, network });
     const p2pClass = P2P.get(chain);

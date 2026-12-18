@@ -168,12 +168,12 @@ describe('V8', () => {
       });
     });
 
-    const streamClient = (body, statusCode) =>
+    const streamClient = (body, statusCode, headers) =>
       class {
         listTransactions() {
           const stream = new Readable({ read() {} });
           setImmediate(() => {
-            if (statusCode) stream.emit('response', { statusCode });
+            if (statusCode) stream.emit('response', { statusCode, headers });
             stream.push(body);
             stream.push(null);
           });
@@ -190,6 +190,73 @@ describe('V8', () => {
         addressFormat: null,
         client
       });
+
+    it('requests grouped history only for DUCX mainnet tokens and accepts older node responses', async () => {
+      const queries = [];
+      const server = require('http').createServer((req, res) => {
+        queries.push(new URL(req.url, 'http://localhost').searchParams);
+        res.end('{"txid":"old","height":3,"satoshis":"11"}\n');
+      });
+      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+      try {
+        const url = 'http://127.0.0.1:' + server.address().port;
+        const token = '0x0000000000000000000000000000000000000001';
+        const load = async (chain, tokenAddress) => {
+          const v8 = new V8({ chain, network: 'livenet', url });
+          const get = require('util').promisify(v8.getTransactions.bind(v8));
+          const rows = await get({ ...wallet, beAuthPublicKey2: 'wallet', tokenAddress }, 0);
+          rows.map(row => row.txid).should.deep.equal(['old']);
+        };
+        await load('ducx', token);
+        await load('ducx');
+        await load('eth', token);
+        queries.map(q => q.get('groupTokenTransfers')).should.deep.equal(['true', null, null]);
+      } finally {
+        server.close();
+      }
+    });
+
+    it('distinguishes indexed token history from an older node response', done => {
+      const client = streamClient('', 200, { 'x-token-history-revision': 'v2', 'x-token-indexed-height': '10500' });
+      explorer(client).getTransactions(wallet, 0, (err, txs, indexed, height) => {
+        should.not.exist(err);
+        indexed.should.equal('v2');
+        height.should.equal(10500);
+        explorer(streamClient('', 200)).getTransactions(wallet, 0, (legacyErr, legacyTxs, legacyIndexed) => {
+          should.not.exist(legacyErr);
+          should.not.exist(legacyIndexed);
+          done();
+        });
+      });
+    });
+
+    for (const indexedHeight of [undefined, '10500']) {
+      const reason = indexedHeight ? 'above the indexed height' : 'without an indexed height';
+      it('does not cache a token stream ' + reason, done => {
+        const headers = { 'x-token-history-revision': 'v4', 'x-token-indexed-height': indexedHeight };
+        const row = { txid: 'recent', height: indexedHeight ? 10501 : -1, satoshis: '17' };
+        const client = streamClient(JSON.stringify(row), 200, headers);
+        explorer(client).getTransactions(wallet, 0, (err, txs, revision, height) => {
+          should.not.exist(err);
+          txs.should.deep.equal([row]);
+          revision.should.equal('v4');
+          should.not.exist(height);
+          done();
+        });
+      });
+    }
+
+    it('returns event-only payments without advancing the cache height', done => {
+      const row = { txid: 'bridge', height: 100, metadataPending: true, satoshis: '117913481357722' };
+      const headers = { 'x-token-history-revision': 'v3', 'x-token-indexed-height': '10500' };
+      explorer(streamClient(JSON.stringify(row), 200, headers)).getTransactions(wallet, 0, (err, txs, revision, height) => {
+        should.not.exist(err);
+        txs.should.deep.equal([row]);
+        revision.should.equal('v3');
+        should.not.exist(height);
+        done();
+      });
+    });
 
     it('should fail once on an error response instead of parsing its body', done => {
       const cb = sinon.spy();

@@ -9,6 +9,10 @@ import { TransformOptions } from '../../../../types/TransformOptions';
 import { IEVMBlock, IEVMTransaction } from '../types';
 import { EVMTransactionStorage } from './transaction';
 
+function isDucxMainnet(chain: string, network: string) {
+  return chain === 'DUCX' && network === 'mainnet';
+}
+
 @LoggifyClass
 export class EVMBlockModel extends BaseBlock<IEVMBlock> {
   constructor(storage?: StorageService) {
@@ -59,7 +63,7 @@ export class EVMBlockModel extends BaseBlock<IEVMBlock> {
   }) {
     const { chain, network, transactions, parentChain, forkHeight, initialSyncComplete } = params;
     const blockOp = await this.getBlockOp(params);
-    const convertedBlock = blockOp.updateOne.update.$set;
+    const convertedBlock = { processed: params.block.processed, ...blockOp.updateOne.update.$set };
     const { height, timeNormalized, time } = convertedBlock;
 
     // Put in the transactions first
@@ -92,6 +96,7 @@ export class EVMBlockModel extends BaseBlock<IEVMBlock> {
     }
 
     await this.collection.updateOne({ hash: convertedBlock.hash, chain, network }, { $set: { processed: true } });
+    if (isDucxMainnet(chain, network)) this.events.emit('ducxBlock');
   }
 
   async getBlockOp(params: { block: IEVMBlock; chain: string; network: string }) {
@@ -112,6 +117,12 @@ export class EVMBlockModel extends BaseBlock<IEVMBlock> {
 
     const height = block.height;
     logger.debug('Setting blockheight: %o', height);
+    // The live worker reimports its current tip. Do not hide a completed DUCX
+    // block from the transfer index while refreshing the same hash.
+    const { processed, ...fields } = block;
+    const update = isDucxMainnet(chain, network)
+      ? { $set: { ...fields, timeNormalized }, $setOnInsert: { processed: false } }
+      : { $set: { ...fields, processed, timeNormalized } };
     return {
       updateOne: {
         filter: {
@@ -119,41 +130,61 @@ export class EVMBlockModel extends BaseBlock<IEVMBlock> {
           chain,
           network
         },
-        update: {
-          $set: { ...block, timeNormalized }
-        },
+        update,
         upsert: true
       }
     };
   }
 
+  // Transactions can be written before the block itself. A retry on a new fork
+  // must remove those rows before the wallet's fallback decoder can use them.
+  private async clearIncompleteFork(chain: string, network: string, block: IBlock) {
+    const otherHash = { $type: 'string' as const, $ne: block.hash };
+    await EVMTransactionStorage.collection.deleteMany({
+      chain,
+      network,
+      blockHeight: block.height,
+      blockHash: otherHash
+    });
+    await this.collection.deleteMany({ chain, network, processed: false, height: block.height, hash: otherHash });
+  }
+
   async handleReorg(params: { block: IBlock; chain: string; network: string }): Promise<boolean> {
     const { block, chain, network } = params;
     const prevHash = block.previousBlockHash;
-    let localTip = await this.getLocalTip(params);
-    if (block != null && localTip != null && (localTip.hash === prevHash || localTip.hash === block.hash)) {
-      return false;
-    }
-    if (!localTip || localTip.height === 0) {
-      return false;
-    }
-    if (block) {
-      const prevBlock = await this.collection.findOne({ chain, network, hash: prevHash });
-      if (prevBlock) {
-        localTip = prevBlock;
-      } else {
-        logger.error("Previous block isn't in the DB need to roll back until we have a block in common");
+    const localTip = await this.getLocalTip(params);
+    if (!localTip || localTip.hash === block.hash) return false;
+    const ducxMainnet = isDucxMainnet(chain, network);
+    if (localTip.hash === prevHash) {
+      if (ducxMainnet && block.height === localTip.height + 1 && block.hash) {
+        await this.clearIncompleteFork(chain, network, block);
       }
-      logger.info(`Resetting tip to ${localTip.height - 1}`, { chain, network });
+      return false;
     }
-    const reorgOps = [
-      this.collection.deleteMany({ chain, network, height: { $gte: localTip.height } }),
-      EVMTransactionStorage.collection.deleteMany({ chain, network, blockHeight: { $gte: localTip.height } })
-    ];
-    await Promise.all(reorgOps);
+    if (localTip.height === 0) return false;
 
-    logger.debug('Removed data from above blockHeight: %o', localTip.height);
-    return localTip.hash !== prevHash;
+    const prevBlock = await this.collection.findOne({ chain, network, hash: prevHash });
+    if (!prevBlock) {
+      logger.error("Previous block isn't in the DB need to roll back until we have a block in common");
+    }
+    // A replacement block is imported immediately when its parent is known.
+    // Removing that parent would leave a hole in the DUCX transfer index.
+    const keepParent = ducxMainnet && prevBlock?.processed && prevBlock.height + 1 === block.height;
+    const rollbackHeight = keepParent ? block.height : prevBlock?.height ?? localTip.height;
+    logger.info(`Resetting tip to ${rollbackHeight - 1}`, { chain, network });
+    const removeBlocks = () => this.collection.deleteMany({ chain, network, height: { $gte: rollbackHeight } });
+    const removeTransactions = () =>
+      EVMTransactionStorage.collection.deleteMany({ chain, network, blockHeight: { $gte: rollbackHeight } });
+    if (ducxMainnet) {
+      // The old tip triggers rollback on retry. Keep it until transaction cleanup succeeds.
+      await removeTransactions();
+      await removeBlocks();
+    } else {
+      await Promise.all([removeBlocks(), removeTransactions()]);
+    }
+
+    logger.debug('Removed data starting at blockHeight: %o', rollbackHeight);
+    return !prevBlock;
   }
 
   _apiTransform(block: Partial<MongoBound<IEVMBlock>>, options?: TransformOptions): any {

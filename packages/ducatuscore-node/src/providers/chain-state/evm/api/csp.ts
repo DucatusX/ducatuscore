@@ -1,6 +1,6 @@
 import { CryptoRpc } from '@ducatuscore/crypto-rpc';
 import { ObjectID } from 'mongodb';
-import { Readable } from 'stream';
+import { pipeline, Readable } from 'stream';
 import Web3 from 'web3';
 import { Transaction } from 'web3-eth';
 import { AbiItem } from 'web3-utils';
@@ -175,11 +175,17 @@ export class BaseEVMStateProvider extends InternalStateProvider implements IChai
   }
 
   async populateReceipt(tx: MongoBound<IEVMTransaction>) {
+    const checkBlock = tx.chain === 'DUCX' && tx.network === 'mainnet' && !!tx.blockHash;
+    const matchesBlock = (receipt: NonNullable<IEVMTransaction['receipt']>) =>
+      receipt.blockHash === tx.blockHash && receipt.transactionHash === tx.txid;
+    if (checkBlock && tx.receipt && !matchesBlock(tx.receipt)) delete tx.receipt;
     if (!tx.receipt) {
       const receipt = await this.getReceipt(tx.network, tx.txid);
       if (receipt) {
+        if (checkBlock && !matchesBlock(receipt)) return tx;
         const fee = receipt.gasUsed * tx.gasPrice;
-        await EVMTransactionStorage.collection.updateOne({ _id: tx._id }, { $set: { receipt, fee } });
+        const filter = checkBlock ? { _id: tx._id, blockHash: tx.blockHash } : { _id: tx._id };
+        await EVMTransactionStorage.collection.updateOne(filter, { $set: { receipt, fee } });
         tx.receipt = receipt;
         tx.fee = fee;
       }
@@ -359,35 +365,35 @@ export class BaseEVMStateProvider extends InternalStateProvider implements IChai
     return query;
   }
 
-  async streamWalletTransactions(params: StreamWalletTransactionsParams) {
-    const { network, wallet, res, args } = params;
-    const { web3 } = await this.getWeb3(network);
-    const query = this.getWalletTransactionQuery(params);
-
-    let transactionStream = new Readable({ objectMode: true });
-    const walletAddresses = (await this.getWalletAddresses(wallet._id!)).map(waddres => waddres.address);
-    const ethTransactionTransform = new EVMListTransactionsStream(walletAddresses);
-    const populateReceipt = new PopulateReceiptTransform();
-
-    transactionStream = EVMTransactionStorage.collection
-      .find(query)
+  protected legacyWalletTransactions(params: StreamWalletTransactionsParams, web3: Web3, query: object): Readable {
+    const { args, wallet } = params;
+    const cursor = EVMTransactionStorage.collection.find(query)
       .sort({ blockTimeNormalized: 1 })
       .addCursorFlag('noCursorTimeout', true);
+    if (!args.tokenAddress && !wallet._id) return cursor;
+    const filter = args.tokenAddress
+      ? new Erc20RelatedFilterTransform(web3, args.tokenAddress)
+      : new InternalTxRelatedFilterTransform(web3, wallet._id);
+    // The Mongo driver emits end even on read failure. Propagate the error
+    // through the filter so a partial history cannot look complete.
+    return pipeline(cursor, filter, err => {
+      if (err) logger.debug(`Wallet history cursor failed: ${err}`);
+    });
+  }
 
-    if (!args.tokenAddress && wallet._id) {
-      const internalTxTransform = new InternalTxRelatedFilterTransform(web3, wallet._id);
-      transactionStream = transactionStream.pipe(internalTxTransform);
-    }
-
-    if (args.tokenAddress) {
-      const erc20Transform = new Erc20RelatedFilterTransform(web3, args.tokenAddress);
-      transactionStream = transactionStream.pipe(erc20Transform);
-    }
-
-    transactionStream
-      .pipe(populateReceipt)
-      .pipe(ethTransactionTransform)
-      .pipe(res);
+  async streamWalletTransactions(params: StreamWalletTransactionsParams) {
+    const { network, wallet, res } = params;
+    const { web3 } = await this.getWeb3(network);
+    const walletAddresses = (await this.getWalletAddresses(wallet._id!)).map(row => row.address);
+    pipeline(
+      this.legacyWalletTransactions(params, web3, this.getWalletTransactionQuery(params)),
+      new PopulateReceiptTransform(),
+      new EVMListTransactionsStream(walletAddresses),
+      res,
+      err => {
+        if (err) logger.error(`Wallet history stream failed: ${err}`);
+      }
+    );
   }
 
   async getErc20Transfers(
