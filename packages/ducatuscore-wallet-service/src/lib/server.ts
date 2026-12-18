@@ -10,6 +10,7 @@ import { V8 } from './blockchainexplorers/v8';
 import { ChainService } from './chain/index';
 import { toWeiBN } from './chain/weiamount';
 import { Common } from './common';
+import { DUC_BLOCKCHAIN_CLOSE_DATE, DUC_REQUEST_PROCESSING_WEEKDAY } from './common/constants';
 import { getNodeConfig } from './config/config';
 import { ClientError } from './errors/clienterror';
 import { FiatRateService } from './fiatrateservice';
@@ -31,7 +32,6 @@ import {
   Wallet
 } from './model';
 import { Storage } from './storage';
-import { DUC_BLOCKCHAIN_CLOSE_DATE, DUC_REQUEST_PROCESSING_WEEKDAY } from './common/constants';
 
 const config = require('../config');
 const Uuid = require('uuid');
@@ -3355,67 +3355,31 @@ export class WalletService implements IWalletService {
     const seenReceive = {};
 
     const moves: { [txid: string]: ITxProposal } = {};
-    // remove 'fees' and 'moves' (probably change addresses)
     txs = _.filter(txs, tx => {
-      // double spend or error
-      // This should be shown on the client, so we dont remove it here
-      //    if (tx.height && tx.height <= -3)
-      //      return false;
+      const received = tx.category === 'receive';
+      const moved = tx.category === 'move' && !indexedSend[tx.txid];
+      if (!received && !moved && tx.category !== 'send') return false;
+      if (received && isBelowDust(tx, tx.satoshis)) return false;
 
-      if (tx.category == 'receive') {
-        if (isBelowDust(tx, tx.satoshis)) return false;
-
-        const output = {
-          address: tx.address,
-          amount: absAmount(tx, tx.satoshis)
-        };
-        if (seenReceive[tx.txid]) {
-          seenReceive[tx.txid].outputs.push(output);
-          return false;
-        } else {
-          tx.outputs = [output];
-          seenReceive[tx.txid] = tx;
-          return true;
-        }
+      // V8 reverses the history stream, including the outputs of an ungrouped
+      // multisend. Preserve that order and the primary recipient across node versions.
+      const grouped = tx.chain === 'DUCX' && Array.isArray(tx.tokenOutputs) && tx.tokenOutputs.length;
+      const outputs = grouped
+        ? tx.tokenOutputs.slice().reverse()
+        : [{ address: tx.address, amount: absAmount(tx, tx.satoshis) }];
+      const seen = moved ? moves : received ? seenReceive : seenSend;
+      if (seen[tx.txid]) {
+        seen[tx.txid].outputs.push(...outputs);
+        return false;
       }
-      if (tx.category == 'send') {
-        const output = {
-          address: tx.address,
-          amount: absAmount(tx, tx.satoshis)
-        };
-        if (seenSend[tx.txid]) {
-          seenSend[tx.txid].outputs.push(output);
-          return false;
-        } else {
-          tx.outputs = [output];
-          seenSend[tx.txid] = tx;
-          return true;
-        }
-      }
-
-      // move without send?
-      if (tx.category == 'move' && !indexedSend[tx.txid]) {
-        const output = {
-          address: tx.address,
-          amount: absAmount(tx, tx.satoshis)
-        };
-
-        if (moves[tx.txid]) {
-          moves[tx.txid].outputs.push(output);
-          return false;
-        } else {
-          moves[tx.txid] = tx;
-          tx.outputs = [output];
-          return true;
-        }
-      }
+      tx.outputs = outputs;
+      seen[tx.txid] = tx;
+      return true;
     });
 
-    // Filter out moves:
-    // This are moves from the wallet to itself. There are 2+ outputs. one if the change
-    // the other a main address for the wallet.
+    // Only multi-output moves can contain change. DUCX has no UTXO change addresses.
     _.each(moves, (v, k) => {
-      if (v.outputs.length <= 1) {
+      if (v.outputs.length <= 1 || v.chain === 'DUCX') {
         delete moves[k];
       }
     });
@@ -3498,7 +3462,7 @@ export class WalletService implements IWalletService {
               break;
             case 'move':
               ret.action = 'moved';
-              ret.amount = absAmount(tx, tx.satoshis);
+              ret.amount = tx.chain === 'DUCX' ? sumAmounts(tx, tx.outputs) : absAmount(tx, tx.satoshis);
               ret.addressTo = tx.outputs && tx.outputs.length ? tx.outputs[0].address : null;
               ret.outputs = tx.outputs;
               break;
@@ -4150,10 +4114,26 @@ export class WalletService implements IWalletService {
       walletCacheKey = `${wallet.id}-${opts.tokenAddress}`;
     }
 
+    const isDucxMainnet = wallet.chain === Constants.CHAINS.DUCX && wallet.network === Constants.NETWORKS.LIVENET;
+    const indexedTokens = isDucxMainnet && !!opts.tokenAddress && !opts.multisigContractAddress;
+    let tokenRevision: string | undefined;
+    let readCache = !indexedTokens;
+    let writeCache = !indexedTokens;
+
     if (opts.multisigContractAddress) {
       wallet.multisigContractAddress = opts.multisigContractAddress;
       walletCacheKey = `${wallet.id}-${opts.multisigContractAddress}`;
     }
+
+    // Keep one recent stream per token so even a response without a revision
+    // can invalidate it. Confirmed rows remain isolated by revision.
+    const streamWalletId = indexedTokens ? `${walletCacheKey}-erc20-stream` : walletCacheKey;
+    const refreshingTokenHistory = indexedTokens && skip == 0;
+    const streamKeyAtTip = (added = 0) => {
+      if (!indexedTokens) return streamKey;
+      const tip = (cacheStatus.tipIndex ?? -1) + added;
+      return `${streamKey}-${tokenRevision}-tip-${tip}`;
+    };
 
     let CONFIRMATIONS_TO_START_CACHING = Defaults.CONFIRMATIONS_TO_START_CACHING;
     if (Constants.CONFIRMATIONS_TO_START_CACHING[wallet.chain] != null) {
@@ -4176,6 +4156,23 @@ export class WalletService implements IWalletService {
           });
         },
         next => {
+          if (!indexedTokens || !bc.getCheckData) return next();
+          // Only a fully indexed node can supply a token history revision.
+          // An old node or an unavailable wallet check must never seed the versioned cache.
+          bc.getCheckData(wallet, (err, check) => {
+            if (!err && check?.tokenHistoryRevision) {
+              tokenRevision = check.tokenHistoryRevision;
+              walletCacheKey += `-erc20-${tokenRevision}`;
+              readCache = true;
+            }
+            return next();
+          });
+        },
+        next => {
+          if (!readCache) {
+            cacheStatus = {};
+            return next();
+          }
           this.storage.getTxHistoryCacheStatusV8(walletCacheKey, (err, inCacheStatus) => {
             if (err) return cb(err);
             cacheStatus = inCacheStatus;
@@ -4183,16 +4180,16 @@ export class WalletService implements IWalletService {
           });
         },
         next => {
-          if (skip == 0 || !streamKey) return next();
+          if (!readCache || skip == 0 || !streamKey) return next();
 
           logger.debug('Checking streamKey/skip %o', { streamKey, skip });
-          this.storage.getTxHistoryStreamV8(walletCacheKey, (err, result) => {
+          this.storage.getTxHistoryStreamV8(streamWalletId, (err, result) => {
             if (err) return next(err);
             if (!result) return next();
 
-            if (result.streamKey != streamKey) {
+            if (result.streamKey != streamKeyAtTip()) {
               logger.debug('Deleting old stream cache:' + result.streamKey);
-              return this.storage.clearTxHistoryStreamV8(walletCacheKey, next);
+              return this.storage.clearTxHistoryStreamV8(streamWalletId, next);
             }
 
             streamData = result.items;
@@ -4212,10 +4209,15 @@ export class WalletService implements IWalletService {
             return next();
           }
 
-          const startBlock = cacheStatus.updatedHeight || 0;
+          let startBlock = cacheStatus.updatedHeight || 0;
+          // The indexed token cache contains whole confirmed blocks. A legacy
+          // replica can omit the last multisend, so its txid cannot delimit the overlap.
+          if (indexedTokens && cacheStatus.tipHeight) {
+            startBlock = Math.max(startBlock, cacheStatus.tipHeight + 1);
+          }
           logger.debug(' ########### GET HISTORY v8 startBlock/bcH] %o', { startBlock, bcHeight });
 
-          bc.getTransactions(wallet, startBlock, (err, txs) => {
+          const processHistory = (err, txs, streamRevision, indexedHeight?) => {
             if (err) {
               // The node may fail to get the latest txs (e.g. its BSC indexer is out of quota). With a cached
               // history, serve that instead of failing the whole request: only the newest txs are missing.
@@ -4225,6 +4227,11 @@ export class WalletService implements IWalletService {
                 return next();
               }
               return cb(err);
+            }
+            if (indexedTokens) {
+              // The stream and the wallet height can be served by different replicas.
+              const caughtUp = Number.isSafeInteger(indexedHeight) && indexedHeight >= bcHeight;
+              writeCache = readCache && caughtUp && tokenRevision === streamRevision;
             }
             const dustThreshold = ChainService.getDustAmountValue(wallet.chain);
             this._normalizeTxHistory(walletCacheKey, txs, dustThreshold, bcHeight, (err, inTxs: any[]) => {
@@ -4238,10 +4245,10 @@ export class WalletService implements IWalletService {
                   return tx.txid != cacheStatus.tipTxId;
                 });
 
-                // only store stream IF cache is been used.
-                //
+                // For DUCX tokens, split the stream after determining which rows enter the confirmed cache.
+                if (indexedTokens) return next();
                 logger.info(`Storing stream cache for ${walletCacheKey}: ${lastTxs.length} txs`);
-                return this.storage.storeTxHistoryStreamV8(walletCacheKey, streamKey, lastTxs, next);
+                return this.storage.storeTxHistoryStreamV8(streamWalletId, streamKey, lastTxs, next);
               }
 
               lastTxs = inTxs;
@@ -4249,9 +4256,28 @@ export class WalletService implements IWalletService {
               // First load: the confirmed txs are written to the history cache below, the rest goes to the
               // stream cache. Without it, scrolling right after the first load would fetch the history from
               // the explorer once more. It is stored only after the history cache, see the last step.
-              firstLoadStream = _.filter(inTxs, tx => tx.confirmations < CONFIRMATIONS_TO_START_CACHING);
+              if (!indexedTokens) {
+                firstLoadStream = _.filter(inTxs, tx => tx.confirmations < CONFIRMATIONS_TO_START_CACHING);
+              }
               return next();
             });
+          };
+
+          bc.getTransactions(wallet, startBlock, (err, txs, streamRevision, indexedHeight) => {
+            const changed = indexedTokens && streamRevision && streamRevision !== tokenRevision;
+            if (err || !changed || !cacheStatus.tipTxId) return processHistory(err, txs, streamRevision, indexedHeight);
+
+            // A reorg or wallet import can change entries below startBlock. Read the full
+            // history once without mixing snapshots or populating either cache version.
+            const useFullHistory = (fullErr, rows, revision) => {
+              if (!fullErr) {
+                readCache = false;
+                cacheStatus = {};
+              }
+              return processHistory(fullErr, rows, revision);
+            };
+            if (!startBlock) return useFullHistory(null, txs, streamRevision);
+            return bc.getTransactions(wallet, 0, useFullHistory);
           });
         },
         next => {
@@ -4261,7 +4287,7 @@ export class WalletService implements IWalletService {
           //                     ^skip+limit       ^skip
 
           // Do we have enough results in last txs?
-          if (lastTxs.length >= skip + limit) {
+          if (!readCache || lastTxs.length >= skip + limit) {
             resultTxs = lastTxs.slice(skip, skip + limit);
             fromCache = false;
             fromBc = true;
@@ -4287,7 +4313,7 @@ export class WalletService implements IWalletService {
             skip -= lastTxs.length;
           }
           // Complete result
-          this.storage.getTxHistoryCacheV8(walletCacheKey, skip, limit, (err, oldTxs) => {
+          const appendCached = (err, oldTxs) => {
             if (err) {
               return next(err);
             }
@@ -4305,7 +4331,10 @@ export class WalletService implements IWalletService {
 
             resultTxs = resultTxs.concat(oldTxs);
             return next();
-          });
+          };
+          // A parallel request may have already cached rows included in lastTxs.
+          const snapshot = indexedTokens ? cacheStatus : undefined;
+          this.storage.getTxHistoryCacheV8(walletCacheKey, skip, limit, appendCached, snapshot);
         },
         next => {
           if (!resultTxs.length) {
@@ -4322,9 +4351,12 @@ export class WalletService implements IWalletService {
           });
         },
         next => {
-          if (streamData) {
-            return next();
+          // The block hash may still be cached when a new payout arrives.
+          // Scrolling must not reuse offsets from before this refresh.
+          if (refreshingTokenHistory && !writeCache) {
+            return this.storage.clearTxHistoryStreamV8(streamWalletId, next);
           }
+          if (!writeCache || streamData) return next();
           // We have now TXs from 'tipHeight` to end in `lastTxs`.
           // Store hard confirmed TXs
           // confirmations here is bcHeight - tip + 1, so OK.
@@ -4341,13 +4373,15 @@ export class WalletService implements IWalletService {
 
           // A stream cache saved while the history cache write failed would point at a history that is
           // not there: scrolling would then skip the confirmed txs. So it goes in only after that write.
-          const storeFirstLoadStream = err => {
-            if (err || !firstLoadStream) return next(err);
-            logger.info(`Storing stream cache for ${walletCacheKey} on first load: ${firstLoadStream.length} txs`);
-            return this.storage.storeTxHistoryStreamV8(walletCacheKey, streamKey, firstLoadStream, next);
+          const storeStream = err => {
+            if (err) return next(err);
+            const items = indexedTokens ? _.difference(lastTxs, txsToCache) : firstLoadStream;
+            if (!items) return next();
+            logger.info(`Storing stream cache for ${walletCacheKey}: ${items.length} txs`);
+            return this.storage.storeTxHistoryStreamV8(streamWalletId, streamKeyAtTip(txsToCache.length), items, next);
           };
           if (!txsToCache.length) {
-            return storeFirstLoadStream(null);
+            return storeStream(null);
           }
 
           const updateHeight = bcHeight - CONFIRMATIONS_TO_START_CACHING;
@@ -4356,7 +4390,7 @@ export class WalletService implements IWalletService {
             cacheStatus.tipIndex,
             txsToCache,
             updateHeight,
-            storeFirstLoadStream
+            storeStream
           );
         }
       ],

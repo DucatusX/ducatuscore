@@ -84,6 +84,7 @@ router.get('/:pubKey/check', Auth.authenticateMiddleware, async (req: Authentica
       network,
       wallet
     });
+    if (chain === 'DUCX' && network === 'mainnet') res.set('Cache-Control', 'no-store');
     res.send(result);
   } catch (err) {
     res.status(500).json(err);

@@ -304,8 +304,9 @@ export class InternalStateProvider implements IChainStateService {
 
   async walletCheck(params: WalletCheckParams) {
     let { chain, network, wallet } = params;
-    return new Promise(resolve => {
+    return new Promise<{ lastAddress?: string; sum: number }>((resolve, reject) => {
       const addressStream = WalletAddressStorage.collection.find({ chain, network, wallet }).project({ address: 1 });
+      addressStream.on('error', reject);
       let sum = 0;
       let lastAddress;
       addressStream.on('data', (walletAddress: IWalletAddress) => {

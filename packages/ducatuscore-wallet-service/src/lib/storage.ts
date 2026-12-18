@@ -2,7 +2,9 @@ import * as async from 'async';
 import _ from 'lodash';
 import { Db } from 'mongodb';
 import * as mongodb from 'mongodb';
+import { DucConvertRequest } from 'src/lib/model/duc-convert-request';
 import { Common } from './common';
+import { Rate } from './fiatrateproviders';
 import logger from './logger';
 import {
   Address,
@@ -18,8 +20,6 @@ import {
   Wallet
 } from './model';
 import { exponentialBackoff, isPermanentConnectionError } from './retry';
-import { Rate } from './fiatrateproviders';
-import { DucConvertRequest } from 'src/lib/model/duc-convert-request';
 
 const BCHAddressTranslator = require('./bchaddresstranslator'); // only for migration
 const $ = require('preconditions').singleton();
@@ -1075,15 +1075,13 @@ export class Storage {
   //
   // In a query, tipIndex - skip - limit would be the oldest tx to be queried.
 
-  getTxHistoryCacheV8(walletId, skip, limit, cb) {
+  getTxHistoryCacheV8(walletId, skip, limit, cb, snapshot?: { tipIndex: number | null }) {
     $.checkArgument(skip >= 0);
     $.checkArgument(limit >= 0);
 
-    this.getTxHistoryCacheStatusV8(walletId, (err, cacheStatus) => {
+    const readPage = (err, cacheStatus) => {
       if (err) return cb(err);
-
-      if (_.isNull(cacheStatus.tipId)) return cb(null, []);
-      // console.log('Cache status in GET:', cacheStatus); //TODO
+      if (cacheStatus.tipIndex == null) return cb(null, []);
 
       let firstPosition = cacheStatus.tipIndex - skip - limit + 1;
       const lastPosition = cacheStatus.tipIndex - skip + 1;
@@ -1112,7 +1110,9 @@ export class Storage {
           const txs = _.map(result, 'tx');
           return cb(null, txs);
         });
-    });
+    };
+    if (snapshot) return readPage(null, snapshot);
+    return this.getTxHistoryCacheStatusV8(walletId, readPage);
   }
 
   clearWalletCache(walletId, cb) {

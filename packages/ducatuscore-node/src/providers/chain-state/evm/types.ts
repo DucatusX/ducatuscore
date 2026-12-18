@@ -178,8 +178,19 @@ export type IEVMTransaction = ITransaction & {
 };
 
 export type IEVMTransactionTransformed = IEVMTransaction & {
+  tokenAmount?: string;
+  tokenOutputs?: Array<{ address: string; amount: string }>;
   initialFrom?: string;
 };
+
+// An indexed event can be displayed before its transaction details are available.
+export type IEVMHistoryRow =
+  | (IEVMTransactionTransformed & { metadataPending?: false })
+  | (Partial<IEVMTransactionTransformed> &
+      Pick<IEVMTransaction, 'chain' | 'network' | 'txid' | 'from' | 'to'> & {
+        metadataPending: true;
+        tokenAmount: string;
+      });
 
 export interface TransactionJSON {
   txid: string;

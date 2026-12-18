@@ -89,6 +89,275 @@ describe('History', function() {
       });
     });
 
+    function ducHistoryFixture() {
+      const tokenAddress = '0xc98983b0e68507efeba531e4714419cd271114a1';
+      const ducx = { id: wallet.id, chain: 'ducx', network: 'livenet' };
+      const rows = [
+        { txid: 'direct', height: 8000, satoshis: '100' },
+        { txid: 'bridge', height: 7000, satoshis: '117913481357722' }
+      ].map(tx => ({ ...tx, chain: 'DUCX', category: 'receive', blockTime: '2026-09-09T10:00:45Z' }));
+      const service = Object.create(server);
+      service.syncWallet = (wallet, cb) => cb();
+      service._getBlockchainHeight = (chain, network, cb) => cb(null, BCHEIGHT, 'hash');
+      service.checkSwapTxs = (wallet, txs, cb) => cb(null, txs);
+      const load = require('util').promisify(service.getTxHistoryV8.bind(service));
+      const bc = {
+        getCheckData: (wallet, cb) => cb(null, { tokenHistoryRevision: 'after' }),
+        getTransactions: sinon.stub().callsFake((wallet, start, cb) => {
+          cb(null, rows.filter(tx => tx.height >= start).map(tx => ({ ...tx })), 'after', BCHEIGHT + 500);
+        })
+      };
+      return { service, rows, bc, load, ducx, tokenAddress };
+    }
+
+    it('keeps grouped DUCX token outputs intact across cached pages', async function() {
+      const { bc, ducx, rows, tokenAddress, load } = ducHistoryFixture();
+      const outputs = [{ address: 'alice', amount: '90071992547409931234' }, { address: 'bob', amount: '7' }];
+      rows[0] = { ...rows[0], category: 'send', satoshis: '-90071992547409931241', tokenOutputs: outputs };
+      rows[1] = {
+        ...rows[1],
+        satoshis: '9',
+        tokenOutputs: [{ address: 'self', amount: '2' }, { address: 'self', amount: '7' }]
+      };
+      for (let pass = 0; pass < 2; pass++) {
+        const sent = (await load(bc, ducx, { tokenAddress }, 0, 1)).items[0];
+        sent.amount.should.equal('90071992547409931241');
+        sent.outputs.should.deep.equal(outputs.slice().reverse());
+        sent.addressTo.should.equal('bob');
+        const received = (await load(bc, ducx, { tokenAddress }, 1, 1)).items[0];
+        received.amount.should.equal('9');
+        received.outputs.should.deep.equal(rows[1].tokenOutputs.slice().reverse());
+      }
+    });
+
+    for (const grouped of [true, false]) {
+      it('keeps DUCX moves to each owned address across cache reads, grouped=' + grouped, async function() {
+        const { bc, ducx, rows, tokenAddress, load } = ducHistoryFixture();
+        const outputs = [{ address: 'alice', amount: '90071992547409931234' }, { address: 'bob', amount: '7' }];
+        const total = '90071992547409931241';
+        const move = { ...rows[0], category: 'move', address: 'alice', satoshis: outputs[0].amount };
+        if (grouped) {
+          rows[0] = { ...move, satoshis: total, tokenOutputs: outputs };
+        } else {
+          rows[0] = move;
+          rows.unshift({ ...move, address: 'bob', satoshis: '7' });
+        }
+        for (let pass = 0; pass < 2; pass++) {
+          const result = await load(bc, ducx, { tokenAddress }, 0, 5);
+          result.items.map(tx => tx.txid).should.deep.equal(['direct', 'bridge']);
+          const moved = result.items[0];
+          moved.action.should.equal('moved');
+          moved.amount.should.equal(total);
+          moved.outputs.should.deep.equal(outputs.slice().reverse());
+          moved.addressTo.should.equal('bob');
+        }
+      });
+    }
+
+    it('does not cache incomplete history from a lagging replica for any DUCX token', async function() {
+      const { bc, ducx, rows, load } = ducHistoryFixture();
+      const tokenAddress = '0x0000000000000000000000000000000000000012';
+      const page = () => load(bc, ducx, { tokenAddress }, 0, 25);
+      bc.getTransactions.onFirstCall().callsArgWith(2, null, [{ ...rows[1] }], 'after', 7500);
+      (await page()).items.map(tx => tx.txid).should.deep.equal(['bridge']);
+      (await page()).items.map(tx => tx.txid).should.deep.equal(['direct', 'bridge']);
+      bc.getTransactions.lastCall.args[1].should.equal(0);
+      (await page()).fromCache.should.equal(true);
+    });
+
+    for (const reason of ['missing metadata', 'older wallet check', 'lagging index']) {
+      it('discards the previous DUCX stream after a refresh with ' + reason, async function() {
+        const { bc, ducx, rows, tokenAddress, load } = ducHistoryFixture();
+        const page = skip => load(bc, ducx, { tokenAddress }, skip, 1);
+        await page(0);
+        (await page(1)).useStream.should.equal(true);
+
+        // A new block is visible before the cached blockchain height and hash change.
+        rows.unshift({ ...rows[0], txid: 'payout', height: BCHEIGHT + 1 });
+        if (reason === 'older wallet check') {
+          bc.getCheckData = sinon.stub().callsFake(bc.getCheckData);
+          bc.getCheckData.onFirstCall().callsArgWith(1, null, {});
+        } else {
+          const height = reason === 'missing metadata' ? undefined : BCHEIGHT - 1;
+          bc.getTransactions.onSecondCall().callsArgWith(2, null, [{ ...rows[0] }], 'after', height);
+        }
+
+        const ids = [];
+        for (let skip = 0; skip < 4; skip++) {
+          const result = await page(skip);
+          ids.push(...result.items.map(tx => tx.txid));
+        }
+        ids.should.deep.equal(['payout', 'direct', 'bridge']);
+      });
+    }
+
+    it('shows a newly indexed multisend on the second page while the cached block hash is unchanged', async function() {
+      const { bc, ducx, rows, tokenAddress, load } = ducHistoryFixture();
+      const page = async skip => (await load(bc, ducx, { tokenAddress }, skip, 1)).items.map(tx => tx.txid);
+      await page(0);
+      const pending = { ...rows[0], txid: 'pending', height: -1, category: 'send' };
+      bc.getTransactions.onSecondCall().callsArgWith(2, null, [{ ...pending }], 'after', undefined);
+      (await page(0)).should.deep.equal(['pending']);
+
+      const payout = { ...rows[0], txid: 'payout', height: BCHEIGHT + 1 };
+      bc.getTransactions.onThirdCall().callsArgWith(2, null, [pending, payout], 'after', payout.height);
+      (await page(1)).should.deep.equal(['payout']);
+      (await page(2)).should.deep.equal(['direct']);
+      (await page(3)).should.deep.equal(['bridge']);
+      bc.getTransactions.callCount.should.equal(3);
+    });
+
+    it('keeps DUCX streams separate across revisions with the same confirmed tip position', async function() {
+      const { bc, ducx, rows, tokenAddress, load } = ducHistoryFixture();
+      const page = skip => load(bc, ducx, { tokenAddress }, skip, 1);
+      await page(0);
+      rows.unshift({ ...rows[0], txid: 'old', height: BCHEIGHT });
+      await page(0);
+      bc.getCheckData = (wallet, cb) => cb(null, { tokenHistoryRevision: 'next' });
+      bc.getTransactions = (wallet, start, cb) => cb(null, rows.slice(1).map(tx => ({ ...tx })), 'next', BCHEIGHT);
+      await page(0);
+      bc.getCheckData = (wallet, cb) => cb(null, { tokenHistoryRevision: 'after' });
+      bc.getTransactions = (wallet, start, cb) => cb(null, [{ ...rows[0] }], 'after', BCHEIGHT);
+      (await page(1)).items.map(tx => tx.txid).should.deep.equal(['direct']);
+    });
+
+    for (const gap of [0, 1]) {
+      it('avoids overlap when a legacy replica misses the cached multisend, block gap=' + gap, async function() {
+        const { rows, bc, ducx, tokenAddress, load } = ducHistoryFixture();
+        const tip = BCHEIGHT - Constants.CONFIRMATIONS_TO_START_CACHING.ducx + 1;
+        const direct = { ...rows[0], height: tip - gap };
+        const payout = { ...rows[1], height: tip };
+        rows.splice(0, rows.length, payout, direct);
+        const page = async (skip, limit) => {
+          const result = await load(bc, ducx, { tokenAddress }, skip, limit);
+          return result.items.map(tx => tx.txid);
+        };
+        (await page(0, 10)).should.deep.equal(['bridge', 'direct']);
+
+        // The signed wallet check still uses the new node. The old node can
+        // return direct transfers and mempool entries but cannot see the payout.
+        const recent = { ...direct, height: tip + 1, txid: 'recent' };
+        const pending = { ...direct, height: -1, txid: 'pending', category: 'send' };
+        bc.getTransactions = (wallet, start, cb) => {
+          const visible = [pending, recent, direct].filter(tx => tx.height < 0 || tx.height >= start);
+          cb(null, visible.map(tx => ({ ...tx })));
+        };
+        const expected = ['pending', 'recent', 'bridge', 'direct'];
+        (await page(0, 10)).should.deep.equal(expected);
+        const ids = [];
+        for (let skip = 0; skip <= expected.length; skip++) ids.push(...await page(skip, 1));
+        ids.should.deep.equal(expected);
+      });
+    }
+
+    it('does not append DUC history cached by a faster concurrent request', async function() {
+      const { bc, ducx, tokenAddress, load } = ducHistoryFixture();
+      let release;
+      const waiting = new Promise(resolve => {
+        bc.getTransactions.onFirstCall().callsFake((wallet, start, cb) => {
+          release = () => bc.getTransactions(wallet, start, cb);
+          resolve();
+        });
+      });
+      const slow = load(bc, ducx, { tokenAddress }, 0, 25);
+      await waiting;
+      const fast = await load(bc, ducx, { tokenAddress }, 0, 25);
+      release();
+      for (const result of [fast, await slow]) {
+        result.items.map(tx => tx.txid).should.deep.equal(['direct', 'bridge']);
+      }
+    });
+
+    it('paginates DUC history after a new transfer enters the confirmed cache', async function() {
+      const { service, rows, bc, ducx, tokenAddress, load } = ducHistoryFixture();
+      await load(bc, ducx, { tokenAddress }, 0, 1);
+      rows.unshift({ ...rows[0], txid: 'newer', height: 9900, blockTime: '2026-09-10T10:00:45Z' });
+      service._getBlockchainHeight = (chain, network, cb) => cb(null, BCHEIGHT + 500, 'next');
+      const ids = [];
+      for (let skip = 0; skip < 4; skip++) {
+        const page = await load(bc, ducx, { tokenAddress }, skip, 1);
+        ids.push(...page.items.map(tx => tx.txid));
+      }
+      ids.should.deep.equal(['newer', 'direct', 'bridge']);
+    });
+
+    it('keeps cached DUC history available when a full retry fails, then recovers', async function() {
+      const { rows, bc, ducx, tokenAddress, load } = ducHistoryFixture();
+      const page = () => load(bc, ducx, { tokenAddress }, 0, 25);
+      bc.getCheckData = (wallet, cb) => cb(null, { tokenHistoryRevision: 'before' });
+      bc.getTransactions.onFirstCall().callsArgWith(2, null, [{ ...rows[0] }], 'before', BCHEIGHT);
+      await page();
+      bc.getTransactions.onThirdCall().callsArgWith(2, new Error('node unavailable'));
+      const fallback = await page();
+      fallback.fromCache.should.equal(true);
+      fallback.items.map(tx => tx.txid).should.deep.equal(['direct']);
+      bc.getTransactions.lastCall.args[1].should.equal(0);
+      const recovered = await page();
+      recovered.items.map(tx => tx.txid).should.deep.equal(['direct', 'bridge']);
+    });
+
+    it('rebuilds DUC history past an old cache tip and serves the bridge payment once', async function() {
+      const { rows, load, ducx, tokenAddress } = ducHistoryFixture();
+      const oldKey = wallet.id + '-' + tokenAddress;
+      const newer = { txid: 'direct', blockheight: 8000, amount: '100' };
+      const { promisify } = require('util');
+      await promisify(storage.storeTxHistoryCacheV8.bind(storage))(oldKey, null, [newer], 9000);
+      let revision = 'before';
+      let streamRevision = revision;
+      const bc = {
+        getCheckData: (wallet, cb) => cb(null, { tokenHistoryRevision: revision }),
+        getTransactions: sinon.stub().callsFake((wallet, start, cb) => {
+          const visible = rows.filter(tx => {
+            if (tx.txid === 'bridge' && streamRevision !== 'after') return false;
+            return tx.height >= start;
+          });
+          cb(null, visible.map(tx => ({ ...tx })), streamRevision, BCHEIGHT);
+        })
+      };
+      const before = await load(bc, ducx, { tokenAddress }, 0, 25);
+      before.items.map(tx => tx.txid).should.deep.equal(['direct']);
+      const cached = await load(bc, ducx, { tokenAddress }, 0, 25);
+      cached.fromCache.should.equal(true);
+      bc.getTransactions.lastCall.args[1].should.be.above(8000);
+      // The payout arrives between the wallet check and the incremental history read.
+      streamRevision = 'after';
+      const previousCalls = bc.getTransactions.callCount;
+      const concurrent = await load(bc, ducx, { tokenAddress }, 0, 25);
+      concurrent.items.map(tx => tx.txid).should.deep.equal(['direct', 'bridge']);
+      concurrent.fromCache.should.equal(false);
+      bc.getTransactions.callCount.should.equal(previousCalls + 2);
+      bc.getTransactions.lastCall.args[1].should.equal(0);
+      // A late response must not overwrite the old version.
+      streamRevision = 'before';
+      const old = await load(bc, ducx, { tokenAddress }, 0, 25);
+      old.items.map(tx => tx.txid).should.deep.equal(['direct']);
+      old.fromCache.should.equal(true);
+      revision = 'after';
+      // The check and the history stream can hit different replicas during a deployment.
+      streamRevision = undefined;
+      const legacy = await load(bc, ducx, { tokenAddress }, 0, 25);
+      legacy.items.map(tx => tx.txid).should.deep.equal(['direct']);
+      streamRevision = 'before';
+      const lagging = await load(bc, ducx, { tokenAddress }, 0, 25);
+      lagging.items.map(tx => tx.txid).should.deep.equal(['direct']);
+      streamRevision = revision;
+      const first = await load(bc, ducx, { tokenAddress }, 0, 25);
+      bc.getTransactions.lastCall.args[1].should.equal(0);
+      bc.getTransactions.firstCall.args[1].should.equal(0);
+      first.items.map(tx => tx.txid).should.deep.equal(['direct', 'bridge']);
+      first.items[1].action.should.equal('received');
+      first.items[1].amount.should.equal('117913481357722');
+      const again = await load(bc, ducx, { tokenAddress }, 0, 25);
+      again.fromCache.should.equal(true);
+      again.items.map(tx => tx.txid).should.deep.equal(['direct', 'bridge']);
+      const page = await load(bc, ducx, { tokenAddress }, 1, 1);
+      page.items.map(tx => tx.txid).should.deep.equal(['bridge']);
+      bc.getCheckData = (wallet, cb) => cb(new Error('old node'));
+      const uncached = await load(bc, ducx, { tokenAddress }, 1, 1);
+      bc.getTransactions.lastCall.args[1].should.equal(0);
+      uncached.items.map(tx => tx.txid).should.deep.equal(['bridge']);
+    });
+
     it('should get tx history from insight, 20 items', function(done) {
       helpers.stubHistory(50, BCHEIGHT);
       server.getTxHistory({ limit: 20 }, function(err, txs, fromCache) {

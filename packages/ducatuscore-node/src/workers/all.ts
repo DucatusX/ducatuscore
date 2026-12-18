@@ -27,7 +27,7 @@ export const FullClusteredWorker = async () => {
 
   services.push(Storage, Event);
   if (cluster.isPrimary) {
-    services.push(P2P);
+    services.push(Modules, P2P);
     if (args.DEBUG) {
       services.push(Api);
     } else {
